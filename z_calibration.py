@@ -159,8 +159,14 @@ class ZCalibrationHelper:
         else:
             new_min = kin.axes_min[2] + adjustment
             new_max = kin.axes_max[2] + adjustment
-        kin.axes_min = kin.axes_min._replace(z=new_min)
-        kin.axes_max = kin.axes_max._replace(z=new_max)
+        if hasattr(kin.axes_min, '_replace'):
+            kin.axes_min = kin.axes_min._replace(z=new_min)
+            kin.axes_max = kin.axes_max._replace(z=new_max)
+        else:
+            kin.axes_min = type(kin.axes_min)(
+                kin.axes_min[:2] + (new_min,) + kin.axes_min[3:])
+            kin.axes_max = type(kin.axes_max)(
+                kin.axes_max[:2] + (new_max,) + kin.axes_max[3:])
     def _build_config(self):
         pass
     cmd_CALIBRATE_Z_help = ("Automatically calibrates the nozzle offset"
