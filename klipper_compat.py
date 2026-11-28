@@ -547,6 +547,47 @@ class ToolheadCompat:
             'homed_axes', '')
         return axis in homed_axes
 
+    def require_kinematic_position(self, gcode, section_name):
+        """Verify SET_KINEMATIC_POSITION is registered before probing."""
+        handlers = getattr(gcode, 'ready_gcode_handlers', None)
+        if handlers is None:
+            handlers = getattr(gcode, 'gcode_handlers', None)
+        if handlers is not None and 'SET_KINEMATIC_POSITION' not in handlers:
+            raise self.printer.config_error(
+                "%s: kinematic_offset requires [force_move] with"
+                " enable_force_move: True (SET_KINEMATIC_POSITION is not"
+                " registered)" % (section_name,))
+
+    def update_z_limits(self, adjustment, rail=None):
+        """Shift kinematics Z min/max limits by adjustment."""
+        kin = self._toolhead().get_kinematics()
+        axes_min = getattr(kin, 'axes_min', None)
+        axes_max = getattr(kin, 'axes_max', None)
+        if axes_min is None or axes_max is None:
+            return
+        if rail is not None:
+            new_min = rail.position_min + adjustment
+            new_max = rail.position_max + adjustment
+        else:
+            new_min = axes_min[2] + adjustment
+            new_max = axes_max[2] + adjustment
+        kin.axes_min = _replace_coord_z(axes_min, new_min)
+        kin.axes_max = _replace_coord_z(axes_max, new_max)
+
+    def set_kinematic_z_offset(self, gcode, offset):
+        """Shift kinematic Z position and Z limits by -offset."""
+        pos = self.get_position()
+        gcode.run_script_from_command(
+            "SET_KINEMATIC_POSITION SET_HOMED= Z=%.6f" % (pos[2] - offset,))
+        self.update_z_limits(-offset)
+
+
+def _replace_coord_z(coord, new_z):
+    """Return a copy of a Klipper Coord with the Z axis replaced."""
+    if hasattr(coord, '_replace'):
+        return coord._replace(z=new_z)
+    return type(coord)(coord[:2] + (new_z,) + coord[3:])
+
 
 class ToolchangerCompat:
     """Isolates the klipper-toolchanger active tool and offset attributes."""
@@ -733,13 +774,19 @@ class ProbeCompat:
 class GCodeOffsetCompat:
     """Applies new Z offsets through Klipper's G-Code move object."""
 
-    def __init__(self, gcode, gcode_move=None, offset_gcode=None):
+    def __init__(self, gcode, gcode_move=None, offset_gcode=None,
+                 kinematic_offset=False, toolhead_compat=None):
         self.gcode = gcode
         self.gcode_move = gcode_move
         self.offset_gcode = offset_gcode
+        self.kinematic_offset = kinematic_offset
+        self.toolhead_compat = toolhead_compat
 
     def set_new_offset(self, offset):
         """Reset the old Z offset and apply the newly calculated adjust."""
+        if self.kinematic_offset:
+            self.toolhead_compat.set_kinematic_z_offset(self.gcode, offset)
+            return
         if self.offset_gcode is not None:
             self._run_offset_gcode(offset)
             return

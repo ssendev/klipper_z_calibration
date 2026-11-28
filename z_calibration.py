@@ -40,6 +40,8 @@ class ZCalibrationHelper:
         # stays None on a kinematics that exposes no rails until the first
         # homing event delivers them; the suggestion then names no option.
         self.position_z_endstop = None
+        self.adjusted_z_endstop = 0.
+        self.config_position_endstop = None
         self.name = config.get_name()
         self.printer = config.get_printer()
         self.objects_compat = PrinterObjectCompat(self.printer)
@@ -49,6 +51,7 @@ class ZCalibrationHelper:
         self.toolchanger_compat = ToolchangerCompat(self.objects_compat)
         self.switch_offset = self._getfloat(config, 'switch_offset', None,
                                             above=0.)
+        self.kinematic_offset = config.getboolean('kinematic_offset', False)
         self.offset_margins = self._get_offset_margins(
             config, 'offset_margins', '-1.0,1.0')
         self.speed = self._getfloat(config, 'speed', 50.0, above=0.)
@@ -90,6 +93,10 @@ class ZCalibrationHelper:
         self.error_gcode = self._load_optional_gcode_template(
             config, gcode_macro, 'error_gcode')
         self.query_endstops = self.objects_compat.load_query_endstops(config)
+        if self.kinematic_offset:
+            stepper_z_config = config.getsection('stepper_z')
+            self.config_position_endstop = stepper_z_config.getfloat(
+                'position_endstop')
         if self.endstop_pin is not None:
             # Own the calibration endstop instead of borrowing the one the
             # Z rail registered. Register it under the section name, never
@@ -187,11 +194,17 @@ class ZCalibrationHelper:
     # Klipper lifecycle and status
     def get_status(self, eventtime):
         """Expose last calibration state through Klipper's status API."""
-        return {'last_query': self.last_state,
-                'last_z_offset': self.last_z_offset}
+        status = {'last_query': self.last_state,
+                  'last_z_offset': self.last_z_offset}
+        if self.kinematic_offset:
+            status['adjusted_z_endstop'] = self.adjusted_z_endstop
+        return status
 
     def handle_connect(self):
         """Resolve required printer objects once Klipper is connected."""
+        if self.kinematic_offset:
+            self.toolhead_compat.require_kinematic_position(
+                self.gcode, self.name)
         if self.z_endstop is None:
             self.z_endstop = self.homing_compat.get_z_endstop(
                 self.query_endstops, self.name)
@@ -239,9 +252,9 @@ class ZCalibrationHelper:
         handle_connect. Whether Z is homed is never decided here; that
         comes from the toolhead's homed_axes status.
         """
-        self._latch_z_rail_settings(rails)
+        self._latch_z_rail_settings(rails, homing_state)
 
-    def _latch_z_rail_settings(self, rails):
+    def _latch_z_rail_settings(self, rails, homing_state=None):
         """Cache the Z rail homing settings from a list of rails."""
         # get z homing position from the rail that homes z
         for rail in rails:
@@ -259,6 +272,11 @@ class ZCalibrationHelper:
             if self.position_min is None:
                 self.position_min = settings['position_min']
             self.position_z_endstop = settings['position_endstop']
+            if self.kinematic_offset and homing_state is not None:
+                stepper_name = rail.get_steppers()[0].get_name()
+                adjustment = self.adjusted_z_endstop - rail.position_endstop
+                homing_state.set_stepper_adjustment(stepper_name, adjustment)
+                self.toolhead_compat.update_z_limits(adjustment, rail)
 
     # G-Code command handlers
     cmd_CALIBRATE_Z_help = ("Automatically calibrates the nozzle offset"
@@ -273,11 +291,17 @@ class ZCalibrationHelper:
             nozzle_site = self._get_nozzle_site(gcmd)
             switch_site = self._get_switch_site(gcmd, nozzle_site)
             bed_site = self._get_bed_site(gcmd)
-            switch_offset = self._get_switch_offset(gcmd)
+            if self.kinematic_offset:
+                switch_offset = None
+                endstop_offset = self.config_position_endstop
+            else:
+                switch_offset = self._get_switch_offset(gcmd)
+                endstop_offset = None
             self._log_params(gcmd, switch_offset, nozzle_site, switch_site,
-                             bed_site)
+                             bed_site, endstop_offset=endstop_offset)
             run = CalibrationRun(self, gcmd)
-            run.calibrate_z(switch_offset, nozzle_site, switch_site, bed_site)
+            run.calibrate_z(switch_offset, nozzle_site, switch_site, bed_site,
+                            endstop_offset=endstop_offset)
         except Exception as err:
             self._run_error_gcode(err)
             raise
@@ -338,6 +362,10 @@ class ZCalibrationHelper:
                                         " the current z position")
     def cmd_CALCULATE_SWITCH_OFFSET(self, gcmd):
         """Estimate a new switch_offset from the last calibration result."""
+        if self.kinematic_offset:
+            raise gcmd.error(
+                "when kinematic_offset is enabled,"
+                " CALCULATE_SWITCH_OFFSET is not supported")
         if self.last_z_offset is None:
             raise gcmd.error("%s: must run CALIBRATE_Z first"
                              % (gcmd.get_command()))
@@ -564,9 +592,12 @@ class ZCalibrationHelper:
         return self.calc_mean(z_sorted[middle-1:middle+1])
 
     def _log_params(self, gcmd, switch_offset, nozzle_site, switch_site,
-                    bed_site):
+                    bed_site, endstop_offset=None):
         """Write the effective calibration parameters to the Klipper log."""
-        logging.info("%s: switch_offset=%.3f, offset_margins=%.3f,%.3f,"
+        ref_label = ("position_endstop=%.3f" % (endstop_offset,)
+                     if endstop_offset is not None
+                     else "switch_offset=%.3f" % (switch_offset,))
+        logging.info("%s: %s, kinematic_offset=%s, offset_margins=%.3f,%.3f,"
                      " speed=%.3f, samples=%i, tolerance=%.3f, retries=%i,"
                      " samples_result=%s, lift_speed=%.3f, safe_z_height=%.3f,"
                      " probing_speed=%.3f, second_speed=%.3f,"
@@ -574,7 +605,7 @@ class ZCalibrationHelper:
                      " probe_nozzle_x=%.3f, probe_nozzle_y=%.3f,"
                      " probe_switch_x=%.3f, probe_switch_y=%.3f,"
                      " probe_bed_x=%.3f, probe_bed_y=%.3f"
-                     % (gcmd.get_command(), switch_offset,
+                     % (gcmd.get_command(), ref_label, self.kinematic_offset,
                         self.offset_margins[0], self.offset_margins[1],
                         self.speed, self.samples, self.tolerance,
                         self.retries, self.samples_result, self.lift_speed,
@@ -601,12 +632,14 @@ class CalibrationRun:
         self.probe = self.objects_compat.lookup_probe()
         self.probe_compat = ProbeCompat(helper, self.probe, gcmd)
         self.toolhead_compat = helper.toolhead_compat
-        if helper.offset_gcode is None:
+        if helper.offset_gcode is None and not helper.kinematic_offset:
             gcode_move = self.objects_compat.lookup_gcode_move()
         else:
             gcode_move = None
-        self.gcode_offset = GCodeOffsetCompat(self.gcode, gcode_move,
-                                              helper.offset_gcode)
+        self.gcode_offset = GCodeOffsetCompat(
+            self.gcode, gcode_move, helper.offset_gcode,
+            kinematic_offset=helper.kinematic_offset,
+            toolhead_compat=self.toolhead_compat)
         self.offset_margins = helper.offset_margins
 
     def _probe_on_site(self, endstop, site, check_probe=False, split_xy=False,
@@ -747,7 +780,8 @@ class CalibrationRun:
             return None
         return 'Z homes on the probe, so it is the z_offset of the probe'
 
-    def calibrate_z(self, switch_offset, nozzle_site, switch_site, bed_site):
+    def calibrate_z(self, switch_offset, nozzle_site, switch_site, bed_site,
+                    endstop_offset=None):
         """Run the complete calibration sequence and store the result."""
         try:
             # Execute start gcode. This is inside the try so that a start
@@ -793,16 +827,23 @@ class CalibrationRun:
                 except Exception:
                     logging.exception("Multi-probe end")
             # calculate the offset
-            offset = probe_zero - (switch_zero - nozzle_zero + switch_offset)
+            if endstop_offset is not None:
+                offset = probe_zero - (
+                    switch_zero - nozzle_zero + endstop_offset)
+                ref_term = "position_endstop=%.3f" % (endstop_offset,)
+            else:
+                offset = probe_zero - (
+                    switch_zero - nozzle_zero + switch_offset)
+                ref_term = "switch_offset=%.3f" % (switch_offset,)
             # print result
             # The three values are measured trigger positions, say so:
             # the bed value sits next to the probe z_offset in the
             # suggestion below and must not read as a probe setting.
             self.gcmd.respond_info("%s: measured bed=%.3f - (switch=%.3f"
-                                   " - nozzle=%.3f + switch_offset=%.3f) -->"
+                                   " - nozzle=%.3f + %s) -->"
                                    " new_offset=%.6f"
                                    % (self.gcmd.get_command(), probe_zero,
-                                      switch_zero, nozzle_zero, switch_offset,
+                                      switch_zero, nozzle_zero, ref_term,
                                       offset))
             if abs(offset) > 0.2:
                 self._suggest_endstop_position(offset)
@@ -820,6 +861,8 @@ class CalibrationRun:
             # set states
             self.helper.last_state = True
             self.helper.last_z_offset = offset
+            if self.helper.kinematic_offset:
+                self.helper.adjusted_z_endstop -= offset
         except BaseException:
             # The end gcode still has to dock the probe, but when it fails
             # here it must not replace the calibration error the user needs

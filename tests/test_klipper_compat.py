@@ -677,5 +677,54 @@ class RunGcodeTemplateTest(unittest.TestCase):
         self.assertEqual(context['rawparams'], 'Z=3.5')
 
 
+class KinematicOffsetCompatTest(unittest.TestCase):
+    """Covers kinematic_offset helpers in klipper_compat."""
+
+    def test_require_kinematic_position_rejects_missing_command(self):
+        printer = FakePrinter()
+        gcode = types.SimpleNamespace(ready_gcode_handlers={'G28': object()})
+        compat = klipper_compat.ToolheadCompat(printer)
+        with self.assertRaises(Exception) as ctx:
+            compat.require_kinematic_position(gcode, 'z_calibration')
+        self.assertIn('SET_KINEMATIC_POSITION', str(ctx.exception))
+
+    def test_require_kinematic_position_accepts_registered_command(self):
+        printer = FakePrinter()
+        gcode = types.SimpleNamespace(
+            ready_gcode_handlers={'SET_KINEMATIC_POSITION': object()})
+        compat = klipper_compat.ToolheadCompat(printer)
+        compat.require_kinematic_position(gcode, 'z_calibration')
+
+    def test_update_z_limits_supports_namedtuple_coord(self):
+        from collections import namedtuple
+        Coord = namedtuple('Coord', ('x', 'y', 'z', 'e'))
+        printer = FakePrinter()
+        printer.toolhead.kinematics = types.SimpleNamespace(
+            axes_min=Coord(0.0, 0.0, -5.0, 0.0),
+            axes_max=Coord(200.0, 200.0, 250.0, 0.0))
+        compat = klipper_compat.ToolheadCompat(printer)
+        compat.update_z_limits(1.25)
+        self.assertEqual(printer.toolhead.kinematics.axes_min,
+                         Coord(0.0, 0.0, -3.75, 0.0))
+        self.assertEqual(printer.toolhead.kinematics.axes_max,
+                         Coord(200.0, 200.0, 251.25, 0.0))
+
+    def test_update_z_limits_preserves_extra_axes_on_tuple_coord(self):
+        class TupleCoord(tuple):
+            def __new__(cls, t):
+                return tuple.__new__(cls, t)
+        printer = FakePrinter()
+        printer.toolhead.kinematics = types.SimpleNamespace(
+            axes_min=TupleCoord((0.0, 0.0, -5.0, 0.0, -10.0)),
+            axes_max=TupleCoord((200.0, 200.0, 250.0, 0.0, 100.0)))
+        compat = klipper_compat.ToolheadCompat(printer)
+        compat.update_z_limits(-2.0)
+        self.assertIsInstance(printer.toolhead.kinematics.axes_min, TupleCoord)
+        self.assertEqual(printer.toolhead.kinematics.axes_min,
+                         (0.0, 0.0, -7.0, 0.0, -10.0))
+        self.assertEqual(printer.toolhead.kinematics.axes_max,
+                         (200.0, 200.0, 248.0, 0.0, 100.0))
+
+
 if __name__ == '__main__':
     unittest.main()
